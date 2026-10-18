@@ -30,7 +30,8 @@ TV's pulseaudio mixer monitor (`pcm_output.monitor`), so it reacts to any app, i
   fails to load gets 0 fps). A new run resumes after the last result; delete the file to start
   over. It exits when done, or on Back. The full set takes about 9 hours.
   `scripts/benchmark-tv.sh` installs an IPK on a rooted TV over SSH, runs the benchmark to the
-  end and copies the table back.
+  end and copies the table back. It logs in with the root key at `~/.ssh/lgtv` (`TV_KEY`
+  overrides) and falls back to the root password in `TV_PASSWORD`.
 
 ## Install
 

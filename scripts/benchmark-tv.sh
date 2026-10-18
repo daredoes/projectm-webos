@@ -1,7 +1,10 @@
 #!/bin/sh
 # Installs an IPK on a TV, runs the preset benchmark to the end and copies the results here.
 #
-#   TV_PASSWORD=... scripts/benchmark-tv.sh HOST IPK OUT.tsv [fresh]
+#   scripts/benchmark-tv.sh HOST IPK OUT.tsv [fresh]
+#
+# Logs in with the root SSH key at ~/.ssh/lgtv (TV_KEY overrides). With no key file it falls
+# back to the root password in TV_PASSWORD (needs sshpass).
 #
 # "fresh" deletes earlier results on the TV first; otherwise the benchmark resumes. The app
 # is relaunched whenever results stop coming in before every preset has one (standby, the
@@ -16,16 +19,24 @@ APP=com.daredoes.projectm
 RESULTS="/media/internal/projectm-webos-bench.tsv /media/developer/projectm-webos-bench.tsv"
 PRESETS=/media/developer/apps/usr/palm/applications/$APP/presets
 OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o LogLevel=ERROR"
-export SSHPASS="$TV_PASSWORD"
-tv() { sshpass -e ssh $OPTS "root@$HOST" "$@"; }
+KEY="${TV_KEY:-$HOME/.ssh/lgtv}"
+export SSHPASS="${TV_PASSWORD:-}"
+if [ -f "$KEY" ]; then
+  rssh() { ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes $OPTS "$@"; }
+  rscp() { scp -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes $OPTS "$@"; }
+else
+  rssh() { sshpass -e ssh $OPTS "$@"; }
+  rscp() { sshpass -e scp $OPTS "$@"; }
+fi
+tv() { rssh "root@$HOST" "$@"; }
 # luna-send prints nothing without a PTY on newer firmware.
-luna() { sshpass -e ssh -tt $OPTS "root@$HOST" "luna-send -n 1 $1 '$2'" | tr -d '\r'; }
+luna() { rssh -tt "root@$HOST" "luna-send -n 1 $1 '$2'" | tr -d '\r'; }
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 
 # luna-send -i only streams the install status over a PTY, and busybox timeout takes -t on
 # older firmware but not on newer.
 install() {
-  sshpass -e ssh -tt $OPTS "root@$HOST" "if timeout 1 true 2>/dev/null; then TO='timeout 120'; else TO='timeout -t 120'; fi; \
+  rssh -tt "root@$HOST" "if timeout 1 true 2>/dev/null; then TO='timeout 120'; else TO='timeout -t 120'; fi; \
 \$TO luna-send -i -f luna://com.webos.appInstallService/dev/install '{\"id\":\"$APP\",\"ipkUrl\":\"/media/developer/bench.ipk\",\"subscribe\":true}'" \
     | tr -d '\r' | grep -q '"state": "installed"'
 }
@@ -37,7 +48,7 @@ retry() {
 }
 
 log "installing $IPK on $HOST"
-retry sshpass -e scp $OPTS "$IPK" "root@$HOST:/media/developer/bench.ipk"
+retry rscp "$IPK" "root@$HOST:/media/developer/bench.ipk"
 retry install
 tv "rm -f /media/developer/bench.ipk ${FRESH:+$RESULTS}"
 
@@ -69,6 +80,7 @@ while :; do
   LAST=${DONE:-$LAST}
 done
 
-retry sh -c "sshpass -e ssh $OPTS root@$HOST 'cat $RESULTS 2>/dev/null' > '$OUT'"
+fetch() { tv "cat $RESULTS 2>/dev/null" > "$OUT"; }
+retry fetch
 tv "grep GL: /tmp/projectm-webos.log" || true
 log "results in $OUT"
