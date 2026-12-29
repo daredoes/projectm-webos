@@ -40,6 +40,11 @@ for Music Assistant Party guests, song messages, favorites-only presets and its 
 The app reads `/media/developer/projectm-webos-party` and writes requests to
 `/media/developer/projectm-webos-party-action`. Without the file nothing changes.
 
+## LEDs
+
+TV screen grabbers do not see this app. With HyperHDR on the TV (JSON port 19444), the
+visualizer sends it small copies of the picture, so ambient LEDs follow the visuals.
+
 ## Install
 
 Homebrew Channel: open **Settings**, add the repository

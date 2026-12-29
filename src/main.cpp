@@ -12,6 +12,7 @@
 // pointer click exits, so it behaves like a screensaver. Launched with {"benchmark":true},
 // it feeds every preset a generated drum loop and writes each preset's frame rate to
 // /media/internal/projectm-webos-bench.tsv, resuming where a previous run stopped.
+#include "ledfeed.h"
 #include "party.h"
 
 #include <SDL.h>
@@ -322,6 +323,62 @@ void drawQr(const PartyState& party, int width, int height) {
     glDisable(GL_SCISSOR_TEST);
 }
 
+// Copies the picture on screen, scaled down, to HyperHDR 20 times a second. The pixels are
+// read through a buffer and picked up a tick later, so the GPU never stalls.
+class LedCopy {
+public:
+    void init() {
+        glGenTextures(1, &texture_);
+        glBindTexture(GL_TEXTURE_2D, texture_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kWidth, kHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glGenFramebuffers(1, &fbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture_, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glGenBuffers(1, &pbo_);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo_);
+        glBufferData(GL_PIXEL_PACK_BUFFER, kWidth * kHeight * 4, nullptr, GL_STREAM_READ);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
+
+    void tick(int width, int height) {
+        const Uint32 now = SDL_GetTicks();
+        if (now - last_ < 50 || !feed_.ready(now)) {
+            return;
+        }
+        last_ = now;
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo_);
+        if (read_) {
+            const void* rgba = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, kWidth * kHeight * 4, GL_MAP_READ_BIT);
+            if (rgba) {
+                for (int i = 0; i < kWidth * kHeight; ++i) {
+                    std::copy_n(static_cast<const unsigned char*>(rgba) + i * 4, 3, &rgb_[i * 3]);
+                }
+                glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                feed_.send(imageCommand(rgb_, kWidth, kHeight));
+            }
+        }
+        glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_);
+        // Upside down, because GL rows start at the bottom and images at the top.
+        glBlitFramebuffer(0, 0, width, height, 0, kHeight, kWidth, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_);
+        glReadPixels(0, 0, kWidth, kHeight, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        read_ = true;
+    }
+
+private:
+    static const int kWidth = 96, kHeight = 54;
+    LedFeed feed_;
+    GLuint texture_ = 0, fbo_ = 0, pbo_ = 0;
+    unsigned char rgb_[kWidth * kHeight * 3];
+    Uint32 last_ = 0;
+    bool read_ = false;
+};
+
 // A line of text in a left corner for a few seconds, drawn with stb_easy_font's
 // quads so no font file or texture is needed.
 class Overlay {
@@ -542,6 +599,8 @@ int main(int argc, char** argv) {
     overlay.init();
     Overlay toast;
     toast.init();
+    LedCopy leds;
+    leds.init();
     PartyState party;
     std::string partyText;
     Uint32 partyRead = 0;
@@ -671,6 +730,9 @@ int main(int argc, char** argv) {
             current = path ? path : "";
             projectm_playlist_free_string(path);
             overlay.show((favorites.count(relativePath(presets, current)) ? "* " : "") + presetTitle(current), 4000);
+        }
+        if (!benchmark) {
+            leds.tick(width, height);  // before the text and QR code, which are not for the LEDs
         }
         overlay.draw(width, height);
         toast.draw(width, height, true);
