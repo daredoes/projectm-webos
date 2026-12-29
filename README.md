@@ -33,6 +33,13 @@ TV's pulseaudio mixer monitor (`pcm_output.monitor`), so it reacts to any app, i
   end and copies the table back. It logs in with the root key at `~/.ssh/lgtv` (`TV_KEY`
   overrides) and falls back to the root password in `TV_PASSWORD`.
 
+## Party mode
+
+[Sendspin WebOS](https://github.com/daredoes/sendspin-webos) can drive the visualizer: a QR code
+for Music Assistant Party guests, song messages, favorites-only presets and its own remote keys.
+The app reads `/media/developer/projectm-webos-party` and writes requests to
+`/media/developer/projectm-webos-party-action`. Without the file nothing changes.
+
 ## Install
 
 Homebrew Channel: open **Settings**, add the repository

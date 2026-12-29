@@ -12,6 +12,8 @@
 // pointer click exits, so it behaves like a screensaver. Launched with {"benchmark":true},
 // it feeds every preset a generated drum loop and writes each preset's frame rate to
 // /media/internal/projectm-webos-bench.tsv, resuming where a previous run stopped.
+#include "party.h"
+
 #include <SDL.h>
 #include <GLES3/gl3.h>
 #include <pulse/error.h>
@@ -23,14 +25,17 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -192,6 +197,9 @@ const std::string kAutoChangePath = dataPath("projectm-webos-autochange");
 const std::string kFavoritesOnlyPath = dataPath("projectm-webos-favorites-only");
 const std::string kFavoritesPath = dataPath("projectm-webos-favorites");
 const std::string kBenchPath = dataPath("projectm-webos-bench.tsv");
+// Shared with the Sendspin service, which only looks in /media/developer.
+const char* const kPartyPath = "/media/developer/projectm-webos-party";
+const char* const kPartyActionPath = "/media/developer/projectm-webos-party-action";
 
 // A toggle is a one-character file: '1' for on.
 bool loadFlag(const std::string& path) {
@@ -260,7 +268,61 @@ std::string presetTitle(const std::string& path) {
     return dot == std::string::npos ? name : name.substr(0, dot);
 }
 
-// A line of text in the top-left corner for a few seconds, drawn with stb_easy_font's
+std::string readText(const char* path) {
+    std::ifstream in(path);
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+// Asks the service to do what the app cannot. The stamp makes every request different.
+void requestAction(const std::string& action) {
+    std::ofstream out(kPartyActionPath, std::ios::trunc);
+    out << time(nullptr) << '.' << SDL_GetTicks() << ' ' << action << '\n';
+}
+
+// The remote key's name in the party file, or empty for keys party mode cannot take over.
+std::string partyKey(SDL_Keycode sym) {
+    switch (sym) {
+        case SDLK_LEFT: return "left";
+        case SDLK_RIGHT: return "right";
+        case SDLK_UP: return "up";
+        case SDLK_DOWN: return "down";
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER: return "ok";
+        default: return "";
+    }
+}
+
+// A QR code in the bottom-right corner: a white card with black modules, sized to scan from
+// the sofa. Scissored clears need no shader.
+void drawQr(const PartyState& party, int width, int height) {
+    if (party.qrSize == 0) {
+        return;
+    }
+    const int quiet = 4;  // the blank border scanners need
+    const int cell = std::max(1, height * 3 / 10 / (party.qrSize + quiet * 2));
+    const int side = cell * (party.qrSize + quiet * 2);
+    const int margin = height * 48 / 1080;
+    const int left = width - margin - side;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(left, margin, side, side);
+    glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    for (int y = 0; y < party.qrSize; ++y) {
+        for (int x = 0; x < party.qrSize; ++x) {
+            if (party.qr[y * party.qrSize + x] == '1') {  // GL counts rows from the bottom
+                glScissor(left + (quiet + x) * cell, margin + side - (quiet + y + 1) * cell, cell, cell);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+        }
+    }
+    glDisable(GL_SCISSOR_TEST);
+}
+
+// A line of text in a left corner for a few seconds, drawn with stb_easy_font's
 // quads so no font file or texture is needed.
 class Overlay {
 public:
@@ -323,7 +385,7 @@ public:
         until_ = SDL_GetTicks() + ms;
     }
 
-    void draw(int width, int height) {
+    void draw(int width, int height, bool bottom = false) {
         if (count_ == 0 || SDL_GetTicks() > until_) {
             return;
         }
@@ -333,14 +395,16 @@ public:
         glDisable(GL_BLEND);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_SCISSOR_TEST);
+        // stb_easy_font lines are about 8 units tall.
+        const float top = bottom ? static_cast<float>(height) - margin - 8.0f * scale : margin;
         glUseProgram(program_);
         glUniform2f(glGetUniformLocation(program_, "screen"), static_cast<float>(width), static_cast<float>(height));
         glUniform1f(glGetUniformLocation(program_, "scale"), scale);
         glBindVertexArray(vao_);
-        glUniform2f(glGetUniformLocation(program_, "offset"), margin + scale, margin + scale);  // shadow
+        glUniform2f(glGetUniformLocation(program_, "offset"), margin + scale, top + scale);  // shadow
         glUniform4f(glGetUniformLocation(program_, "color"), 0.0f, 0.0f, 0.0f, 1.0f);
         glDrawArrays(GL_TRIANGLES, 0, count_);
-        glUniform2f(glGetUniformLocation(program_, "offset"), margin, margin);
+        glUniform2f(glGetUniformLocation(program_, "offset"), margin, top);
         glUniform4f(glGetUniformLocation(program_, "color"), 1.0f, 1.0f, 1.0f, 1.0f);
         glDrawArrays(GL_TRIANGLES, 0, count_);
         glBindVertexArray(0);
@@ -476,6 +540,12 @@ int main(int argc, char** argv) {
 
     Overlay overlay;
     overlay.init();
+    Overlay toast;
+    toast.init();
+    PartyState party;
+    std::string partyText;
+    Uint32 partyRead = 0;
+    bool partyLoaded = false;
 
     std::thread audio = benchmark ? std::thread(synthAudio) : std::thread(captureAudio, std::string(source));
     std::vector<float> pending;
@@ -490,11 +560,21 @@ int main(int argc, char** argv) {
         while (SDL_PollEvent(&ev)) {
             const SDL_Keycode sym = ev.type == SDL_KEYDOWN ? ev.key.keysym.sym : 0;
             if (ev.type == SDL_QUIT || (ev.type == SDL_KEYDOWN && isExitKey(ev.key.keysym)) ||
-                (screensaver && ev.type == SDL_KEYDOWN && !isArrowKey(sym)) ||
+                (screensaver && ev.type == SDL_KEYDOWN && !isArrowKey(sym) && !party.keys.count(partyKey(sym))) ||
                 (screensaver && ev.type == SDL_MOUSEBUTTONDOWN)) {
                 g_running = false;
             } else if (benchmark) {
                 continue;
+            } else if (party.keys.count(partyKey(sym))) {
+                const std::string action = party.keys.at(partyKey(sym));
+                if (action == "preset_next") {
+                    projectm_playlist_play_next(playlist, true);
+                } else if (action == "preset_previous") {
+                    projectm_playlist_play_previous(playlist, true);
+                } else if (action != "none" && (!ev.key.repeat || action.compare(0, 6, "volume") == 0)) {
+                    // shortcut: presses within the service's 500 ms poll count once; queue them if that drags.
+                    requestAction(action);
+                }
             } else if (sym == SDLK_RIGHT) {
                 projectm_playlist_play_next(playlist, true);
             } else if (sym == SDLK_LEFT) {
@@ -528,6 +608,28 @@ int main(int argc, char** argv) {
                         favorites.size());
             } else if (ev.type == SDL_KEYDOWN) {
                 fprintf(stderr, "key: sym %d scancode %d\n", sym, ev.key.keysym.scancode);
+            }
+        }
+
+        if (!benchmark && (!partyLoaded || SDL_GetTicks() - partyRead >= 500)) {
+            partyRead = SDL_GetTicks();
+            const std::string text = readText(kPartyPath);
+            if (!partyLoaded || text != partyText) {
+                const PartyState next = parseParty(text);
+                if (next.presets != party.presets) {
+                    // Party mode picks the presets without saving over the viewer's own choice.
+                    const bool only = next.presets.empty() ? loadFlag(kFavoritesOnlyPath) : next.presets == "favorites";
+                    if (only != favoritesOnly) {
+                        favoritesOnly = only;
+                        playingFavorites = fillPlaylist(playlist, presets, favorites, only);
+                    }
+                }
+                if (partyLoaded && next.toastSeq != party.toastSeq && !next.toast.empty()) {
+                    toast.show(next.toast, 6000);
+                }
+                party = next;
+                partyText = text;
+                partyLoaded = true;
             }
         }
 
@@ -571,6 +673,8 @@ int main(int argc, char** argv) {
             overlay.show((favorites.count(relativePath(presets, current)) ? "* " : "") + presetTitle(current), 4000);
         }
         overlay.draw(width, height);
+        toast.draw(width, height, true);
+        drawQr(party, width, height);
 
         SDL_GL_SwapWindow(window);
 
